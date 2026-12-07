@@ -1,4 +1,4 @@
-import { Platform, Dimensions, NativeModules } from 'react-native';
+import { Platform, NativeModules } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
 export interface AttributionResult {
@@ -22,378 +22,332 @@ export interface TrackPurchaseOptions {
   transactionId?: string;
 }
 
-interface NativeInstallReferrerResult {
-  installReferrer?: string | null;
-  responseCode?: number;
+export type DeliveryStatus =
+  | 'delivered'
+  | 'queued'
+  | 'unavailable'
+  | 'rejected';
+class InvalidEvent extends Error {}
+type Fields = Record<string, string | number>;
+type Event = { endpoint: string; fields: Fields };
+
+function unmatched(method: string): AttributionResult {
+  return {
+    matched: false,
+    attributionId: null,
+    clickId: null,
+    confidence: 0,
+    method,
+  };
 }
 
-interface NativeInstallReferrerModule {
-  getInstallReferrer: () => Promise<NativeInstallReferrerResult>;
+async function deadline<T>(
+  task: Promise<T>,
+  ms: number,
+  cancel?: () => void,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      task,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          cancel?.();
+          reject(new Error('Timed out'));
+        }, ms);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
-const STORAGE_KEYS = {
-  TRACKED: 'instally_install_tracked',
-  MATCHED: 'instally_matched',
-  ATTRIBUTION_ID: 'instally_attribution_id',
-} as const;
+function clickFrom(referrer: string): string | undefined {
+  const params = referrer.includes('=')
+    ? referrer
+    : decodeURIComponent(referrer);
+  const ids: string[] = [];
+  for (const pair of params.split('&')) {
+    const index = pair.indexOf('=');
+    if (index < 0) continue;
+    const key = decodeURIComponent(pair.slice(0, index));
+    if (key === 'in_click_id' || key === 'instally_click_id') {
+      ids.push(decodeURIComponent(pair.slice(index + 1)));
+    }
+  }
+  return ids.length === 1 && /^[a-zA-Z0-9_-]{1,128}$/.test(ids[0])
+    ? ids[0]
+    : undefined;
+}
+
+class Client {
+  result: AttributionResult | null = null;
+  private static tail = Promise.resolve();
+  constructor(readonly options: ConfigureOptions) {}
+
+  private key(name: string) {
+    return `instally.play.v1.${this.options.appId}.${name}`;
+  }
+
+  serialize<T>(work: () => Promise<T>): Promise<T> {
+    const next = Client.tail.then(work);
+    Client.tail = next.then(
+      () => {},
+      () => {},
+    );
+    return next;
+  }
+
+  async reset() {
+    await Promise.all(
+      ['install', 'queue', 'request'].map((k) =>
+        AsyncStorage.removeItem(this.key(k)),
+      ),
+    );
+    this.result = null;
+  }
+
+  private async post(path: string, fields: Fields) {
+    const abort = new AbortController();
+    return deadline(
+      (async () => {
+        const response = await fetch(
+          (this.options.apiBase ??
+            'https://us-central1-instally-5f6fd.cloudfunctions.net/api') + path,
+          {
+            method: 'POST',
+            signal: abort.signal,
+            headers: {
+              'Content-Type': 'application/json',
+              'X-App-ID': this.options.appId,
+              'X-API-Key': this.options.apiKey,
+            },
+            body: JSON.stringify({ app_id: this.options.appId, ...fields }),
+          },
+        );
+        if ([400, 422].includes(response.status)) throw new InvalidEvent();
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        return response.json();
+      })(),
+      10000,
+      () => abort.abort(),
+    );
+  }
+
+  private async cached(): Promise<AttributionResult | null> {
+    const saved = await AsyncStorage.getItem(this.key('install'));
+    return saved ? JSON.parse(saved) : null;
+  }
+
+  async install(): Promise<AttributionResult> {
+    if (Platform.OS !== 'android') return unmatched('unsupported_platform');
+    try {
+      const cached = await this.cached();
+      if (cached) {
+        this.result = cached;
+        await this.flush(cached);
+        return { ...cached, method: 'cached' };
+      }
+      const pending = await AsyncStorage.getItem(this.key('request'));
+      let request: { in_click_id: string; install_request_id: string } | null =
+        pending ? JSON.parse(pending) : null;
+      if (!request) {
+        const bridge = NativeModules.InstallyInstallReferrer;
+        if (!bridge) return unmatched('bridge_unavailable');
+        const play = await deadline<{
+          responseCode: number;
+          installReferrer?: string;
+          requestId: string;
+        }>(bridge.getInstallReferrer(), 3500);
+        if (play.responseCode !== 0) return unmatched('referrer_deferred');
+        const click = clickFrom(play.installReferrer ?? '');
+        if (click) {
+          if (!play.requestId) return unmatched('bridge_unavailable');
+          request = { in_click_id: click, install_request_id: play.requestId };
+          await AsyncStorage.setItem(
+            this.key('request'),
+            JSON.stringify(request),
+          );
+        }
+      }
+      let result = unmatched('no_referrer');
+      if (request) {
+        const click = request.in_click_id;
+        const json = await this.post('/v1/attribution', {
+          platform: 'android',
+          ...request,
+        });
+        if (
+          json.matched === true &&
+          json.method === 'referrer' &&
+          json.click_id === click &&
+          typeof json.attribution_id === 'string' &&
+          json.attribution_id.length > 0
+        ) {
+          result = {
+            matched: true,
+            attributionId: json.attribution_id,
+            method: 'referrer',
+            clickId: click,
+            confidence: 1,
+          };
+        } else if (
+          json.matched === false &&
+          json.method === 'no_match' &&
+          json.attribution_id === null &&
+          json.click_id === null
+        ) {
+          result = unmatched(json.method);
+        } else return unmatched('invalid_response');
+      }
+      await AsyncStorage.setItem(this.key('install'), JSON.stringify(result));
+      this.result = result;
+      await this.flush(result);
+      return result;
+    } catch {
+      return unmatched('deferred');
+    }
+  }
+
+  private async queue(): Promise<Event[]> {
+    return JSON.parse((await AsyncStorage.getItem(this.key('queue'))) ?? '[]');
+  }
+
+  private async flush(
+    install: AttributionResult,
+    target?: Event,
+  ): Promise<DeliveryStatus> {
+    if (!install.attributionId) {
+      await AsyncStorage.removeItem(this.key('queue'));
+      return 'unavailable';
+    }
+    const events = await this.queue();
+    for (const event of events.slice(0, 3)) {
+      try {
+        const json = await this.post(event.endpoint, {
+          ...event.fields,
+          attribution_id: install.attributionId,
+        });
+        if (json.status === 'ignored') throw new InvalidEvent();
+        if (
+          !(event.endpoint === '/v1/user-id'
+            ? json.success === true
+            : ['ok', 'duplicate'].includes(json.status))
+        )
+          break;
+      } catch (error) {
+        if (!(error instanceof InvalidEvent)) break;
+        events.shift();
+        await AsyncStorage.setItem(this.key('queue'), JSON.stringify(events));
+        if (target && JSON.stringify(event) === JSON.stringify(target))
+          return 'rejected';
+        continue;
+      }
+      events.shift();
+      await AsyncStorage.setItem(this.key('queue'), JSON.stringify(events));
+      if (
+        target &&
+        event.endpoint === target.endpoint &&
+        JSON.stringify(event.fields) === JSON.stringify(target.fields)
+      )
+        return 'delivered';
+    }
+    return 'queued';
+  }
+
+  async enqueue(event: Event): Promise<DeliveryStatus> {
+    if (Platform.OS !== 'android') return 'unavailable';
+    const install = await this.cached();
+    if (install && !install.matched) return 'unavailable';
+    const events = await this.queue();
+    if (events.length >= 100) {
+      if (install) await this.flush(install);
+      if ((await this.queue()).length >= 100) return 'rejected';
+      return this.enqueue(event);
+    }
+    if (
+      !events.some(
+        (e) =>
+          e.endpoint === event.endpoint &&
+          JSON.stringify(e.fields) === JSON.stringify(event.fields),
+      )
+    ) {
+      events.push(event);
+      await AsyncStorage.setItem(this.key('queue'), JSON.stringify(events));
+    }
+    return install ? this.flush(install, event) : 'queued';
+  }
+}
 
 class Instally {
-  private _appId: string | null = null;
-  private _apiKey: string | null = null;
-  private _apiBase = 'https://us-central1-instally-5f6fd.cloudfunctions.net/api';
-  private _configured = false;
-  private _isAttributed = false;
-  private _attributionId: string | null = null;
-  private _loaded = false;
-
-  private static readonly SDK_VERSION = '1.0.3';
-
-  /**
-   * Configure Instally with your app credentials.
-   * Call this once on app startup.
-   *
-   * ```ts
-   * import { instally } from 'instally-react-native';
-   *
-   * instally.configure({ appId: 'app_xxx', apiKey: 'key_xxx' });
-   * ```
-   */
-  configure(opts: ConfigureOptions): void {
-    this._appId = opts.appId;
-    this._apiKey = opts.apiKey;
-    if (opts.apiBase) this._apiBase = opts.apiBase;
-    this._configured = true;
-
-    this.loadCachedState();
-  }
-
-  /**
-   * Track install attribution. Safe to call on every launch — only runs once per install.
-   *
-   * ```ts
-   * const result = await instally.trackInstall();
-   * console.log('Matched:', result.matched);
-   * ```
-   */
-  async trackInstall(): Promise<AttributionResult> {
-    if (!this._configured) {
-      console.warn('[Instally] Error: call instally.configure() before trackInstall()');
-      return { matched: false, attributionId: null, confidence: 0, method: 'error', clickId: null };
-    }
-
-    const tracked = await AsyncStorage.getItem(STORAGE_KEYS.TRACKED);
-    if (tracked === 'true') {
-      const cached: AttributionResult = {
-        matched: (await AsyncStorage.getItem(STORAGE_KEYS.MATCHED)) === 'true',
-        attributionId: await AsyncStorage.getItem(STORAGE_KEYS.ATTRIBUTION_ID),
-        confidence: 0,
-        method: 'cached',
-        clickId: null,
-      };
-      this._isAttributed = cached.matched;
-      this._attributionId = cached.attributionId;
-      return cached;
-    }
-
-    const { width, height } = Dimensions.get('screen');
-
-    const payload: Record<string, unknown> = {
-      app_id: this._appId,
-      platform: Platform.OS,
-      device_model: this.getDeviceModel(),
-      os_version: this.getOsVersion(),
-      screen_width: Math.round(width),
-      screen_height: Math.round(height),
-      timezone: this.getTimezone(),
-      language: this.getLanguage(),
-      sdk_version: Instally.SDK_VERSION,
-    };
-
-    Object.assign(payload, await this.getAndroidInstallReferrerPayload());
-
-    try {
-      const json = await this.post('/v1/attribution', payload);
-      const result: AttributionResult = {
-        matched: json.matched ?? false,
-        attributionId: json.attribution_id ?? null,
-        confidence: json.confidence ?? 0,
-        method: json.method ?? 'unknown',
-        clickId: json.click_id ?? null,
-      };
-
-      await AsyncStorage.setItem(STORAGE_KEYS.TRACKED, 'true');
-      await AsyncStorage.setItem(STORAGE_KEYS.MATCHED, result.matched ? 'true' : 'false');
-      if (result.attributionId) {
-        await AsyncStorage.setItem(STORAGE_KEYS.ATTRIBUTION_ID, result.attributionId);
-      }
-
-      this._isAttributed = result.matched;
-      this._attributionId = result.attributionId;
-
-      console.log(
-        `[Instally] Install attribution: matched=${result.matched}, confidence=${result.confidence}, method=${result.method}`
-      );
-
-      return result;
-    } catch (error) {
-      console.warn('[Instally] Attribution error:', error);
-      return { matched: false, attributionId: null, confidence: 0, method: 'error', clickId: null };
-    }
-  }
-
-  /**
-   * Track an in-app purchase attributed to the install.
-   *
-   * ```ts
-   * await instally.trackPurchase({
-   *   productId: 'premium_monthly',
-   *   revenue: 9.99,
-   *   currency: 'USD',
-   *   transactionId: 'txn_123',
-   * });
-   * ```
-   */
-  async trackPurchase(opts: TrackPurchaseOptions): Promise<void> {
-    if (!this._configured) {
-      console.warn('[Instally] Error: call instally.configure() before trackPurchase()');
+  private client?: Client;
+  configure(options: ConfigureOptions) {
+    if (
+      this.client &&
+      JSON.stringify(this.client.options) === JSON.stringify(options)
+    )
       return;
-    }
-
-    const attributionId = this._attributionId ?? (await AsyncStorage.getItem(STORAGE_KEYS.ATTRIBUTION_ID));
-    if (!attributionId) {
-      console.warn('[Instally] No attribution ID found. Install may not have been attributed.');
-      return;
-    }
-
-    const payload: Record<string, unknown> = {
-      app_id: this._appId,
-      attribution_id: attributionId,
-      product_id: opts.productId,
-      revenue: opts.revenue,
-      currency: opts.currency ?? 'USD',
-      timestamp: new Date().toISOString(),
-      sdk_version: Instally.SDK_VERSION,
-    };
-    if (opts.transactionId) {
-      payload.transaction_id = opts.transactionId;
-    }
-
-    try {
-      await this.post('/v1/purchases', payload);
-      console.log(`[Instally] Purchase tracked: ${opts.productId} ${opts.revenue} ${opts.currency ?? 'USD'}`);
-    } catch (error) {
-      console.warn('[Instally] Purchase tracking error:', error);
-    }
+    this.client = new Client({ ...options });
   }
-
-  /**
-   * Link an external user ID (e.g. RevenueCat appUserID) to this install's attribution.
-   * This allows server-side integrations (webhooks) to attribute purchases automatically.
-   *
-   * ```ts
-   * await instally.setUserId(Purchases.appUserID);
-   * ```
-   */
-  async setUserId(userId: string): Promise<void> {
-    if (!this._configured) {
-      console.warn('[Instally] Error: call instally.configure() before setUserId()');
-      return;
-    }
-
-    const attributionId = this._attributionId ?? (await AsyncStorage.getItem(STORAGE_KEYS.ATTRIBUTION_ID));
-    if (!attributionId) {
-      console.warn('[Instally] No attribution ID found. Call trackInstall() before setUserId().');
-      return;
-    }
-
-    try {
-      await this.post('/v1/user-id', {
-        app_id: this._appId,
-        attribution_id: attributionId,
-        user_id: userId,
-        sdk_version: Instally.SDK_VERSION,
-      });
-      console.log(`[Instally] User ID linked: ${userId}`);
-    } catch (error) {
-      console.warn('[Instally] setUserId error:', error);
-    }
+  get isAttributed() {
+    return this.client?.result?.matched ?? false;
   }
-
-  /**
-   * Clear cached install attribution state for development testing.
-   *
-   * ```ts
-   * if (__DEV__) await instally.resetForTesting();
-   * ```
-   */
-  async resetForTesting(): Promise<void> {
-    await Promise.all([
-      AsyncStorage.removeItem(STORAGE_KEYS.TRACKED),
-      AsyncStorage.removeItem(STORAGE_KEYS.MATCHED),
-      AsyncStorage.removeItem(STORAGE_KEYS.ATTRIBUTION_ID),
-    ]);
-    this._isAttributed = false;
-    this._attributionId = null;
-    this._loaded = false;
+  get attributionId() {
+    return this.client?.result?.attributionId ?? null;
   }
-
-  /**
-   * Whether this install was attributed to a tracking link.
-   * Returns the cached in-memory value. Call trackInstall() first to populate.
-   */
-  get isAttributed(): boolean {
-    return this._isAttributed;
-  }
-
-  /**
-   * The attribution ID for this install, or null if not attributed.
-   * Returns the cached in-memory value. Call trackInstall() first to populate.
-   */
-  get attributionId(): string | null {
-    return this._attributionId;
-  }
-
-  private async loadCachedState(): Promise<void> {
-    if (this._loaded) return;
-    try {
-      const [matched, attrId] = await Promise.all([
-        AsyncStorage.getItem(STORAGE_KEYS.MATCHED),
-        AsyncStorage.getItem(STORAGE_KEYS.ATTRIBUTION_ID),
-      ]);
-      this._isAttributed = matched === 'true';
-      this._attributionId = attrId;
-      this._loaded = true;
-    } catch {
-      // Values will be populated after trackInstall().
+  async resetForTesting() {
+    const client = this.client;
+    if (client) await client.serialize(() => client.reset());
+    const keys = [
+      'instally_install_tracked',
+      'instally_matched',
+      'instally_attribution_id',
+    ];
+    if (!client) {
+      const all = await AsyncStorage.getAllKeys();
+      keys.push(...all.filter((key) => key.startsWith('instally.play.v1.')));
     }
+    await Promise.all(keys.map((key) => AsyncStorage.removeItem(key)));
   }
-
-  private getDeviceModel(): string {
-    if (Platform.OS === 'ios') {
-      const constants = (Platform as any).constants;
-      if ((Platform as any).isPad || constants?.interfaceIdiom === 'pad') return 'iPad';
-      if (constants?.interfaceIdiom === 'phone') return 'iPhone';
-      return 'iPhone';
-    }
-    if (Platform.OS === 'android') {
-      const constants = (Platform as any).constants;
-      if (constants?.Model) return constants.Model;
-      if (constants?.Brand) return constants.Brand;
-    }
-    return 'unknown';
+  async trackInstall() {
+    const client = this.client;
+    return client
+      ? client.serialize(() => client.install())
+      : unmatched('error');
   }
-
-  private getOsVersion(): string {
-    if (Platform.OS === 'android') {
-      // Platform.Version on Android is the API level (e.g. 34); the matcher
-      // compares against the human release version (e.g. "14").
-      const release = (Platform as any).constants?.Release;
-      if (release) return String(release);
-    }
-    return Platform.Version?.toString() ?? 'unknown';
-  }
-
-  private getTimezone(): string {
-    try {
-      return Intl.DateTimeFormat().resolvedOptions().timeZone;
-    } catch {
-      return 'unknown';
-    }
-  }
-
-  private getLanguage(): string {
-    try {
-      if (Platform.OS === 'ios') {
-        const settings = (Platform as any).constants?.localeIdentifier;
-        // iOS locale identifiers use underscores ("en_US"); normalize to
-        // BCP-47 so server-side language matching works.
-        if (settings) return String(settings).replace(/_/g, '-');
-      }
-      return Intl.DateTimeFormat().resolvedOptions().locale ?? 'unknown';
-    } catch {
-      return 'unknown';
-    }
-  }
-
-  private async getAndroidInstallReferrerPayload(): Promise<Record<string, unknown>> {
-    if (Platform.OS !== 'android') return {};
-
-    const module = (NativeModules as Record<string, unknown> | undefined)
-      ?.InstallyInstallReferrer as NativeInstallReferrerModule | undefined;
-
-    if (!module || typeof module.getInstallReferrer !== 'function') {
-      return {};
-    }
-
-    try {
-      const result = await module.getInstallReferrer();
-      const referrer = typeof result?.installReferrer === 'string' ? result.installReferrer : '';
-      if (!referrer) return {};
-
-      const clickId =
-        this.parseReferrerParam(referrer, 'in_click_id') ??
-        this.parseReferrerParam(referrer, 'instally_click_id');
-
-      return {
-        install_referrer: referrer,
-        referrer,
-        ...(clickId ? { in_click_id: clickId } : {}),
-      };
-    } catch (error) {
-      console.warn('[Instally] Android install referrer unavailable:', error);
-      return {};
-    }
-  }
-
-  private parseReferrerParam(referrer: string, key: string): string | null {
-    const direct = this.parseReferrerPairs(referrer, key);
-    if (direct) return direct;
-
-    const decoded = this.decodeReferrerValue(referrer);
-    if (decoded !== referrer) {
-      return this.parseReferrerPairs(decoded, key);
-    }
-
-    return null;
-  }
-
-  private parseReferrerPairs(referrer: string, key: string): string | null {
-    for (const pair of referrer.split('&')) {
-      const [rawKey, rawValue = ''] = pair.split('=', 2);
-      if (this.decodeReferrerValue(rawKey) === key) {
-        return this.decodeReferrerValue(rawValue);
-      }
-    }
-    return null;
-  }
-
-  private decodeReferrerValue(value: string): string {
-    try {
-      return decodeURIComponent(value.replace(/\+/g, ' '));
-    } catch {
-      return value;
-    }
-  }
-
-  private async post(endpoint: string, payload: Record<string, unknown>): Promise<any> {
-    const response = await fetch(`${this._apiBase}${endpoint}`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-API-Key': this._apiKey ?? '',
-        'X-App-ID': this._appId ?? '',
+  async trackPurchase(options: TrackPurchaseOptions): Promise<DeliveryStatus> {
+    if (
+      !options.productId ||
+      !Number.isFinite(options.revenue) ||
+      options.revenue < 0
+    )
+      return 'rejected';
+    return this.send({
+      endpoint: '/v1/purchases',
+      fields: {
+        product_id: options.productId,
+        revenue: options.revenue,
+        currency: options.currency ?? 'USD',
+        transaction_id:
+          options.transactionId ||
+          `local-${Date.now()}-${Math.random().toString(36).slice(2)}`,
       },
-      body: JSON.stringify(payload),
     });
-
-    if (!response.ok) {
-      throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+  }
+  async setUserId(userId: string): Promise<DeliveryStatus> {
+    return userId.trim()
+      ? this.send({ endpoint: '/v1/user-id', fields: { user_id: userId } })
+      : 'rejected';
+  }
+  private async send(event: Event): Promise<DeliveryStatus> {
+    const client = this.client;
+    if (!client) return 'rejected';
+    try {
+      return await client.serialize(() => client.enqueue(event));
+    } catch {
+      return 'rejected';
     }
-
-    return response.json();
   }
 }
-
-/** Singleton Instally instance. */
 export const instally = new Instally();
 export default instally;

@@ -1,6 +1,7 @@
 const store: Record<string, string> = {};
 
 const AsyncStorage = {
+  getAllKeys: jest.fn(async () => Object.keys(store)),
   getItem: jest.fn(async (key: string): Promise<string | null> => {
     return store[key] ?? null;
   }),
